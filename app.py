@@ -9,14 +9,16 @@ import shutil
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import islice, takewhile
 from xml.etree import ElementTree
 from PySide6 import QtCore, QtGui, QtWidgets
+import numpy as np
 import pyqtgraph as pg
 from symbols import Symbols
 from svd import SvdDatabase
-from reader import MEMORY_DEFAULT_LENGTH, MEMORY_MAX_LENGTH, MEMORY_TIMEOUT, KeilDownloadWatch, Reader
+from reader import MEMORY_DEFAULT_LENGTH, MEMORY_MAX_LENGTH, MEMORY_TIMEOUT, KeilDownloadWatch, MemoryUnavailable, Reader, validate_jlink_dll
 from data_service import DataService
-from settings_store import PIN_ROLE, SettingsMixin, load_config_ini, save_config_ini
+from settings_store import PIN_ROLE, SCALE_ROLE, SettingsMixin, apply_scale, load_config_ini, parse_scale, save_config_ini
 
 DEFAULT_ELF = ''
 DEFAULT_DLL = r'C:\Program Files\SEGGER\JLink_V978\JLink_x64.dll'
@@ -24,11 +26,32 @@ DEFAULT_SVD = ROOT / 'svd' / 'GD32F30x_XD.svd'
 ROLE = QtCore.Qt.ItemDataRole.UserRole
 MAX_ELF_HISTORY = 5
 COLORS = ['#2563eb', '#e87919', '#16a085', '#a855f7', '#e14b6a', '#7b8b23', '#0f9fca', '#8a5c40']
+LIVE_WINDOW = 10
+RECENT_POINTS = 10_002
 
 
 def normalize_history_key(path):
     text = str(path).strip()
     return os.path.normcase(os.path.normpath(text)) if text else ''
+
+
+def curve_points(x, y, limit):
+    x, y = np.asarray(x, dtype=float), np.asarray(y)
+    if len(x) <= limit:
+        return x, y
+    # 依采样顺序保留每组的首点、峰谷和末点。
+    buckets = max(1, (limit - 4) // 4)
+    width = (len(x) + buckets - 1) // buckets
+    count = len(x) // width
+    grouped = y[:count * width].reshape(count, width)
+    starts = np.arange(count) * width
+    indices = [0, len(x) - 1]
+    tail = y[count * width:]
+    if len(tail):
+        indices.extend((count * width + tail.argmin(), count * width + tail.argmax()))
+    keep = np.unique(np.r_[indices, starts, starts + width - 1,
+                           starts + grouped.argmin(axis=1), starts + grouped.argmax(axis=1)])
+    return x[keep], y[keep]
 
 
 def find_keil_executable():
@@ -112,21 +135,16 @@ def find_keil_project(elf_path):
 
 class NameDelegate(QtWidgets.QStyledItemDelegate):
     pin_width = 23
-    branch_width = 14
 
-    def root_has_branch(self, index):
-        return not index.parent().isValid() and index.model().hasChildren(index)
-
-    def name_option(self, option, index):
+    def name_option(self, option):
         shifted = QtWidgets.QStyleOptionViewItem(option)
-        left = self.pin_width + self.branch_width * self.root_has_branch(index)
-        shifted.rect.adjust(left, 0, 0, 0)
+        shifted.rect.adjust(self.pin_width, 0, 0, 0)
         return shifted
 
     def sizeHint(self, option, index):
         size = super().sizeHint(option, index)
         if index.column() == 0:
-            size.setWidth(size.width() + self.pin_width + self.branch_width * self.root_has_branch(index))
+            size.setWidth(size.width() + self.pin_width)
         return size
 
     def paint(self, painter, option, index):
@@ -134,7 +152,27 @@ class NameDelegate(QtWidgets.QStyledItemDelegate):
             super().paint(painter, option, index)
             return
 
-        super().paint(painter, self.name_option(option, index), index)
+        shifted = self.name_option(option)
+        super().paint(painter, shifted, index)
+        scale = index.data(SCALE_ROLE)
+        if scale:
+            opt = QtWidgets.QStyleOptionViewItem(shifted)
+            self.initStyleOption(opt, index)
+            text = str(index.data(QtCore.Qt.ItemDataRole.DisplayRole) or '')
+            drawn_rect = option.widget.style().subElementRect(
+                QtWidgets.QStyle.SubElement.SE_ItemViewItemText, opt, option.widget)
+            star_x = min(drawn_rect.left() + opt.fontMetrics.horizontalAdvance(text) + 1,
+                         shifted.rect.right() - 10)
+            star_y = drawn_rect.top() + 1
+            painter.save()
+            star_font = QtGui.QFont(opt.font)
+            star_font.setBold(True)
+            star_font.setPointSize(max(9, star_font.pointSize() + 1))
+            painter.setFont(star_font)
+            painter.setPen(QtGui.QColor('#2563eb'))
+            painter.drawText(QtCore.QRect(int(star_x), int(star_y), 12, 16),
+                             QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop, '*')
+            painter.restore()
         gutter = QtCore.QRect(option.rect)
         gutter.setWidth(self.pin_width)
         background = QtWidgets.QStyleOptionViewItem(option)
@@ -143,15 +181,6 @@ class NameDelegate(QtWidgets.QStyledItemDelegate):
                                             background, painter, option.widget)
         if index.parent().isValid():
             return
-
-        if self.root_has_branch(index):
-            branch = QtWidgets.QStyleOption()
-            branch.rect = QtCore.QRect(gutter.right() + 1, gutter.top(), self.branch_width, gutter.height())
-            branch.state = QtWidgets.QStyle.StateFlag.State_Children
-            if self.parent().isExpanded(index):
-                branch.state |= QtWidgets.QStyle.StateFlag.State_Open
-            option.widget.style().drawPrimitive(QtWidgets.QStyle.PrimitiveElement.PE_IndicatorBranch,
-                                                branch, painter, option.widget)
 
         pinned = bool(index.data(PIN_ROLE))
         path = QtGui.QPainterPath()
@@ -183,25 +212,24 @@ class NameDelegate(QtWidgets.QStyledItemDelegate):
         mouse_events = (QtCore.QEvent.Type.MouseButtonPress, QtCore.QEvent.Type.MouseButtonRelease,
                         QtCore.QEvent.Type.MouseButtonDblClick)
         if (not index.parent().isValid() and event.type() in mouse_events
-                and event.button() == QtCore.Qt.MouseButton.LeftButton):
-            offset = event.position().x() - option.rect.left()
-            tree = self.parent()
-            if 0 <= offset < self.pin_width:
-                if event.type() == QtCore.QEvent.Type.MouseButtonRelease:
-                    row = tree.itemFromIndex(index)
-                    QtCore.QTimer.singleShot(0, tree, lambda: tree.window().toggle_watch_pin(row))
-                return True
-            if self.root_has_branch(index) and self.pin_width <= offset < self.pin_width + self.branch_width:
-                if event.type() == QtCore.QEvent.Type.MouseButtonRelease:
-                    tree.setExpanded(index, not tree.isExpanded(index))
-                return True
-        return super().editorEvent(event, model, self.name_option(option, index), index)
+                and event.button() == QtCore.Qt.MouseButton.LeftButton
+                and option.rect.left() <= event.position().x() < option.rect.left() + self.pin_width):
+            if event.type() == QtCore.QEvent.Type.MouseButtonRelease:
+                tree = self.parent()
+                row = tree.itemFromIndex(index)
+                QtCore.QTimer.singleShot(0, tree, lambda: tree.window().toggle_watch_pin(row))
+            return True
+        return super().editorEvent(event, model, self.name_option(option), index)
 
     def updateEditorGeometry(self, editor, option, index):
-        super().updateEditorGeometry(editor, self.name_option(option, index), index)
+        super().updateEditorGeometry(editor, self.name_option(option), index)
 
     def createEditor(self, parent, option, index):
-        if index.column() != 0 or index.parent().isValid() or index.data(ROLE + 1) == 'page':
+        if index.data(ROLE + 1) == 'page':
+            return None
+        if index.column() == 3:
+            return QtWidgets.QLineEdit(parent)
+        if index.column() != 0 or index.parent().isValid():
             return None
         editor = QtWidgets.QLineEdit(parent)
         window = self.parent().window()
@@ -292,6 +320,9 @@ class CurvePane(QtWidgets.QWidget):
         self.loading = False
         self.history_future = None
         self.history_dirty = False
+        self.live_drawn = None
+        self.mini_drawn = None
+        self.mini_updated_at = 0
         self.show_upper_only = False
         chart_layout = QtWidgets.QVBoxLayout(self)
         chart_layout.setContentsMargins(0, 0, 0, 0)
@@ -326,6 +357,7 @@ class CurvePane(QtWidgets.QWidget):
         timeline_header.addWidget(self.curve_target)
         self.follow = QtWidgets.QCheckBox('跟随最新')
         self.follow.setChecked(True)
+        self.follow.toggled.connect(self.follow_changed)
         timeline_header.addWidget(self.follow)
         chart_layout.addLayout(timeline_header)
         self.timeline = pg.PlotWidget()
@@ -340,7 +372,7 @@ class CurvePane(QtWidgets.QWidget):
         self.timeline.addItem(self.region)
         self.region.sigRegionChanged.connect(self.region_changed)
         self.region.sigRegionChangeFinished.connect(lambda: self.follow.setChecked(False) if not self.loading and not self.monitor.loading else None)
-        self.plot.getViewBox().sigRangeChangedManually.connect(lambda *_: self.follow.setChecked(False))
+        self.plot.getViewBox().sigRangeChangedManually.connect(self.plot_range_changed)
         chart_layout.addWidget(self.timeline)
         self.chart_hint = QtWidgets.QLabel('勾选 Watch 变量绘图 · 滚轮缩放 / 拖动平移 · 取消勾选移除曲线')
         self.chart_hint.setWordWrap(True)
@@ -387,6 +419,8 @@ class CurvePane(QtWidgets.QWidget):
             if show:
                 legend.addItem(curve['plot'], curve['name'])
         self.history_dirty = True
+        self.live_drawn = None
+        self.mini_drawn = None
         self.hover_pos = None
         self.hide_curve_hover()
 
@@ -396,6 +430,8 @@ class CurvePane(QtWidgets.QWidget):
             self.history_future = None
         self.hide_curve_hover()
         self.history_dirty = True
+        self.live_drawn = None
+        self.mini_drawn = None
         for curve in self.curves.values():
             curve['plot'].setData([], [])
             curve['mini'].setData([], [])
@@ -407,63 +443,73 @@ class CurvePane(QtWidgets.QWidget):
 
     def reset_view(self):
         self.follow.setChecked(True)
-        self.history_dirty = False
-        latest = 0
-        earliest = float('inf')
-        for curve in self.visible_curves().values():
-            x = list(curve['x'])
-            y = list(curve['y'])
-            curve['plot'].setData(x, y)
-            step = max(1, len(x) // 1500)
-            curve['mini'].setData(x[::step], y[::step])
-            if x:
-                earliest = min(earliest, x[0])
-                latest = max(latest, x[-1])
-
-        start = max(0, latest - 10)
-        if earliest != float('inf'):
-            start = max(earliest, start)
-        end = max(10, latest)
-        self.loading = True
-        self.region.setRegion([start, end])
-        self.plot.setXRange(start, end, padding=0)
-        self.timeline.setXRange(self.monitor.service.history_start or 0, end, padding=.01)
+        self.live_drawn = None
+        self.mini_drawn = None
+        self.draw()
         self.plot.enableAutoRange(axis='y', enable=True)
         self.plot.getViewBox().updateAutoRange()
-        self.loading = False
+
+    def follow_changed(self, follow):
+        self.history_dirty = not follow
+        self.live_drawn = None
+
+    def plot_range_changed(self, axes):
+        self.follow.setChecked(False)
+        if axes[0]:
+            self.region.setRegion(self.plot.viewRange()[0])
+        self.update_curve_hover()
 
     def draw(self):
-        if self.history_future and self.history_future.done():
+        visible = self.visible_curves()
+        if self.history_future is not None and self.history_future.done():
             try:
                 result = self.history_future.result()
-                if not self.follow.isChecked():
-                    for key, curve in self.visible_curves().items():
-                        points = result.get(self.monitor.full_name(self.monitor.items[key][0]), [])
-                        curve['plot'].setData([p[0] for p in points], [p[1] for p in points])
+                if not self.follow.isChecked() and not self.history_dirty:
+                    for curve in visible.values():
+                        points = result.get(curve['name'], [])
+                        x, y = zip(*points) if points else ([], [])
+                        curve['plot'].setData(x, y)
+                    self.update_curve_hover()
             except Exception as exc:
                 self.monitor.status.setText('历史查询失败：' + str(exc))
             self.history_future = None
+
+        samples = {key: curve['x'][-1] for key, curve in visible.items() if curve['x']}
+        latest = max(samples.values(), default=0)
+        end = max(LIVE_WINDOW, latest)
+        history_start = self.monitor.service.history_start or 0
+        timeline_end = max(end, self.monitor.service.history_end)
+        mini_stamp = (samples, history_start, timeline_end)
+        now = time.monotonic()
+        if self.mini_drawn != mini_stamp and (self.mini_drawn is None or now - self.mini_updated_at >= .5):
+            for curve in visible.values():
+                curve['mini'].setData(*curve_points(curve['x'], curve['y'], 480))
+            self.timeline.setXRange(history_start, timeline_end, padding=.01)
+            self.mini_drawn = mini_stamp
+            self.mini_updated_at = now
+
         if not self.follow.isChecked():
             if self.history_dirty and self.history_future is None:
-                names = [self.monitor.full_name(self.monitor.items[key][0]) for key in self.visible_curves()]
-                self.history_future = self.monitor.history_pool.submit(self.monitor.service.chart, names, *self.region.getRegion())
+                names = [curve['name'] for curve in visible.values()]
+                self.history_future = self.monitor.history_pool.submit(
+                    self.monitor.service.chart, names, *self.region.getRegion())
                 self.history_dirty = False
             return
-        latest, earliest = 0, float('inf')
-        for curve in self.visible_curves().values():
-            x, y = list(curve['x']), list(curve['y'])
-            curve['plot'].setData(x, y)
-            step = max(1, len(x) // 1500)
-            curve['mini'].setData(x[::step], y[::step])
-            if x:
-                latest = max(latest, x[-1])
-                earliest = min(earliest, x[0])
-        if latest:
-            self.timeline.setXRange(self.monitor.service.history_start or 0, max(10, latest), padding=.01)
-            if self.follow.isChecked():
-                self.loading = True
-                self.region.setRegion([max(earliest, latest - 10), max(10, latest)])
-                self.loading = False
+
+        if self.live_drawn == samples:
+            return
+        self.live_drawn = samples
+        start = max(0, latest - LIVE_WINDOW)
+        limit = min(1600, max(320, self.plot.viewport().width()))
+        for curve in visible.values():
+            x = list(takewhile(lambda timestamp: timestamp >= start, reversed(curve['x'])))
+            y = list(islice(reversed(curve['y']), len(x)))
+            curve['plot'].setData(*curve_points(x[::-1], y[::-1], limit))
+        self.loading = True
+        self.region.setRegion([start, end])
+        self.plot.setXRange(start, end, padding=0)
+        self.loading = False
+        self.update_curve_hover()
 
     def eventFilter(self, watched, event):
         if (event.type() == QtCore.QEvent.Type.MouseButtonPress
@@ -544,7 +590,7 @@ class CurvePane(QtWidgets.QWidget):
     def region_changed(self):
         if not self.loading and not self.monitor.loading:
             self.history_dirty = True
-        self.plot.setXRange(*self.region.getRegion(), padding=0)
+            self.plot.setXRange(*self.region.getRegion(), padding=0)
 
 class MemoryColumnEdit(QtWidgets.QPlainTextEdit):
     activated = QtCore.Signal(object)
@@ -861,15 +907,15 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle('J-Link Watch · 变量监控')
-        icon_path = Path(sys._MEIPASS) / 'JLinkWatch_JW.ico' if getattr(sys, 'frozen', False) else ROOT / 'JLinkWatch_JW.ico'
+        icon_path = Path(sys._MEIPASS) / 'JLinkWatch_JW.ico' if getattr(sys, 'frozen', False) else Path(__file__).resolve().with_name('JLinkWatch_JW.ico')
         self.setWindowIcon(QtGui.QIcon(str(icon_path)))
         self.resize(1380, 820)
         self.setMinimumSize(1150, 780)
         self.settings_path = ROOT / 'settings.json'
         self.default_elf = DEFAULT_ELF
-        self.elf_history = []
         self.default_dll = DEFAULT_DLL
         self.default_svd = DEFAULT_SVD
+        self.elf_history = []
         self.restoring = False
         self.resume_paused = False
         self.settings_saved_on_close = False
@@ -880,6 +926,9 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.curves = {}
         self.counter = 0
         self.history_pool = ThreadPoolExecutor(max_workers=1)
+        self.export_pool = ThreadPoolExecutor(max_workers=1)
+        self.export_future = None
+        self.export_path = None
         self.busy = False
         self.paused = False
         self.loading = False
@@ -888,13 +937,15 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.keil_watch = KeilDownloadWatch(self.stop_for_keil_download) if sys.platform == 'win32' else None
         self.reader.connected.connect(self.on_connected)
         self.reader.failed.connect(self.on_failure)
-        self.reader.sampled.connect(self.on_sample)
+        self.reader.sampled.connect(self.on_samples)
         self.reader.stopped.connect(self.on_stopped)
         self.reader.cpu_state.connect(self.on_cpu_state)
         self.reader.message.connect(self.on_reader_message)
         self.reader.reset_finished.connect(self.on_reset_finished)
         self.reset_pending = False
-        self.service = DataService(ROOT, self.reader.request_memory)
+        self.service = DataService(ROOT, self.reader.request_memory, self.reader.request_write)
+        self.variable_write = None
+        self.cache_label_updated_at = 0
         self.closing = False
         self.keil_job = None
         self.keil_job_id = None
@@ -926,18 +977,19 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         return button
 
     def setup_tree(self, tree, editable=False):
-        tree.setHeaderLabels(['名称', '数值', '类型'])
+        tree.setHeaderLabels(['名称', '数值', '类型', '备注'])
         tree.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         tree.setColumnWidth(0, 170)
         tree.setColumnWidth(1, 95)
         tree.setColumnWidth(2, 145)
+        tree.setColumnWidth(3, 180)
+        tree.setColumnHidden(3, True)
         tree.header().setStretchLastSection(True)
         tree.setAlternatingRowColors(True)
         tree.setUniformRowHeights(True)
         tree.setIndentation(12)
         tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         if editable:
-            tree.setRootIsDecorated(False)
             tree.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.DoubleClicked | QtWidgets.QAbstractItemView.EditTrigger.EditKeyPressed)
             tree.setItemDelegate(NameDelegate(tree))
         else:
@@ -946,6 +998,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         tree.itemExpanded.connect(self.expand)
         tree.itemCollapsed.connect(lambda _: self.update_plan())
         tree.itemClicked.connect(self.clicked)
+        if editable:
+            tree.itemDoubleClicked.connect(self.watch_double_clicked)
         tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         tree.customContextMenuRequested.connect(lambda point, source=tree: self.context_menu(source, point))
 
@@ -1002,6 +1056,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         keil_actions.addStretch()
         settings.addLayout(keil_actions, 1, 3, 1, 4)
         self.elf_edit.textChanged.connect(self.on_keil_path_changed)
+        self.elf_edit.textChanged.connect(self.publish_paths)
+        self.dll_edit.textChanged.connect(self.publish_paths)
         layout.addLayout(settings)
         splitter = QtWidgets.QSplitter()
         self.splitter = splitter
@@ -1033,7 +1089,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         ll.addLayout(toolbar)
         self.display_area = DisplayArea()
         ll.addWidget(self.display_area, 1)
-        pg.setConfigOptions(antialias=True, background='w', foreground='#66758b')
+        pg.setConfigOptions(antialias=False, background='w', foreground='#66758b')
         self.chart = CurvePane(self, self.curves)
         self.lower_chart = CurvePane(self, {}, secondary=True)
         self.chart_panes = (self.chart, self.lower_chart)
@@ -1073,6 +1129,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.svd_button.setFixedHeight(30)
         watch_header.addWidget(self.svd_button)
         watch_header.addStretch()
+        self.export_data_button = self.button('导出数据', self.export_data)
+        watch_header.addWidget(self.export_data_button)
         self.export_config_button = self.button('导出配置', self.export_config)
         self.import_config_button = self.button('导入配置', self.import_config)
         watch_header.addWidget(self.export_config_button)
@@ -1090,6 +1148,14 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         footer = QtWidgets.QHBoxLayout()
         footer.setContentsMargins(14, 0, 14, 0)
         self.footer_widget.setLayout(footer)
+        self.show_notes_button = self.button('显示备注', self.toggle_notes)
+        self.show_notes_button.setCheckable(True)
+        self.show_notes_button.setFixedHeight(30)
+        self.show_notes_button.setStyleSheet(
+            'QPushButton{border-radius:8px;padding:0 10px}'
+            'QPushButton:checked{background:#e7efff;border-color:#2563eb;color:#173f88;font-weight:600}'
+        )
+        self.show_notes_button.setToolTip('显示或隐藏 Watch 表格中类型右侧的备注列')
         self.add_button = self.button('＋', self.add_row)
         self.remove_button = self.button('−', self.remove_row)
         for b in (self.add_button, self.remove_button):
@@ -1102,6 +1168,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.remove_button.setToolTip('删除选中的监控项；成员行仅从本次 Watch 中移除')
         self.clear_watch_button.setToolTip('清除未钉住的 Watch 变量及其曲线')
         footer.addStretch()
+        footer.addWidget(self.show_notes_button)
         footer.addWidget(self.add_button)
         footer.addWidget(self.remove_button)
         footer.addWidget(self.clear_watch_button)
@@ -1124,6 +1191,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         layout.addLayout(status_bar)
         self.setStyleSheet('''
             QMainWindow {background:#f3f6fa} QWidget {font-family:"Microsoft YaHei UI";font-size:12px;color:#25364c}
+            QDialog,QInputDialog,QMessageBox {background:#f3f6fa;color:#25364c}
+            QDialog QLabel,QInputDialog QLabel,QMessageBox QLabel {color:#25364c;background:transparent}
             QFrame#panel {background:white;border:1px solid #dfe6ef;border-radius:12px}
             QPushButton {background:#f6f8fc;border:1px solid #dce3ee;border-radius:7px;padding:6px 12px}
             QPushButton:hover {background:#eaf0fd;border-color:#9db8ef}
@@ -1177,8 +1246,68 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
     def sync_lower_chart(self):
         self.lower_chart.sync_series({key: curve for key, curve in self.curves.items() if curve['pane'] == 1})
 
+    def dialog_directory(self, operation):
+        previous = self.dialog_directories.get(operation)
+        if isinstance(previous, str):
+            directory = Path(previous)
+            if directory.is_absolute() and directory.is_dir():
+                return directory
+        default_dir = Path.home()
+        if not default_dir.is_dir():
+            default_dir = Path(QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.StandardLocation.DocumentsLocation))
+        return default_dir
+
+    def export_data(self):
+        if self.export_future is not None:
+            return
+        options = ['全部保留数据', '当前曲线时间范围']
+        scope, accepted = QtWidgets.QInputDialog.getItem(self, '导出数据', '时间范围', options, editable=False)
+        if not accepted:
+            return
+        interval = None
+        if scope == options[1]:
+            interval = tuple(self.chart_panes[self.curve_destination].plot.viewRange()[0])
+        default_dir = self.dialog_directory('export_data')
+        filename = time.strftime('JLinkWatch-%Y%m%d-%H%M%S.xlsx')
+        selected, _ = QtWidgets.QFileDialog.getSaveFileName(self, '导出数据', str(default_dir / filename), 'Excel (*.xlsx)')
+        if not selected:
+            return
+        path = Path(selected)
+        if path.suffix.lower() != '.xlsx':
+            path = path.with_suffix('.xlsx')
+            if path.exists() and QtWidgets.QMessageBox.question(
+                    self, '覆盖数据', f'是否覆盖 {path.name}？') != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        scales = {}
+        stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            if item.data(0, ROLE + 1) == 'page':
+                continue
+            scale = str(item.data(0, SCALE_ROLE) or '')
+            if scale:
+                scales[self.full_name(item).strip()] = scale
+            stack.extend(item.child(i) for i in range(item.childCount()))
+        self.dialog_directories['export_data'] = str(path.parent)
+        self.export_path = path
+        self.export_data_button.setEnabled(False)
+        self.status.setText(f'正在导出数据 · {path.name}')
+        self.export_future = self.export_pool.submit(self.service.export_xlsx, path, interval, scales)
+
+    def finish_data_export(self):
+        if self.export_future is None or not self.export_future.done():
+            return
+        try:
+            count = self.export_future.result()
+            self.status.setText(f'已导出 {count:,} 条采样 · {self.export_path}')
+        except Exception as exc:
+            self.status.setText(f'导出数据失败：{exc}')
+        finally:
+            self.export_future = None
+            self.export_data_button.setEnabled(True)
+
     def export_config(self):
-        default_path = str(Path.home() / 'JLinkWatch.ini')
+        default_path = str(self.dialog_directory('export_config') / 'JLinkWatch.ini')
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, '导出配置', default_path, 'INI 配置 (*.ini)')
         if not path:
             return
@@ -1187,6 +1316,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             if Path(path).exists() and QtWidgets.QMessageBox.question(
                     self, '覆盖配置', f'是否覆盖 {Path(path).name}？') != QtWidgets.QMessageBox.StandardButton.Yes:
                 return
+        self.dialog_directories['export_config'] = str(Path(path).parent)
         try:
             save_config_ini(path, self.capture_settings())
         except (OSError, ValueError) as exc:
@@ -1195,10 +1325,11 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.status.setText(f'已导出配置 · {Path(path).name}')
 
     def import_config(self):
-        default_dir = str(Path.home())
+        default_dir = str(self.dialog_directory('import_config'))
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, '导入配置', default_dir, 'INI 配置 (*.ini)')
         if not path:
             return
+        self.dialog_directories['import_config'] = str(Path(path).parent)
         try:
             config = load_config_ini(path)
         except (OSError, ValueError) as exc:
@@ -1474,8 +1605,49 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         except Exception as exc:
             self.symbols = None
             self.status.setText('符号加载失败：' + str(exc))
+        self.publish_paths()
 
-    def reload_symbols_for_start(self):
+    def publish_paths(self):
+        paths = dict(elf_path=self.elf_edit.text().strip(), dll_path=self.dll_edit.text().strip(),
+                     loaded_elf_path=self.symbols.path if self.symbols is not None else None)
+        self.service.set_status(paths=paths)
+        return paths
+
+    def apply_api_paths(self, paths):
+        if self.busy or self.keil_job is not None or self.closing or self.pending_config_import:
+            raise MemoryUnavailable('请等待 J-Link 停止采集及 Keil 作业或配置导入结束后再切换路径。')
+        settings = {}
+        symbols = None
+        for field, key, extensions in (('elf_path', 'elf', ('.axf', '.elf')), ('dll_path', 'dll', ('.dll',))):
+            if field not in paths:
+                continue
+            path = Path(paths[field])
+            if not path.is_absolute() or path.suffix.lower() not in extensions or not path.is_file():
+                raise ValueError(f'{field} 必须指向已存在的绝对路径（{" / ".join(extensions)}）。')
+            settings[key] = str(path.resolve(strict=True))
+        if 'elf' in settings:
+            try:
+                symbols = Symbols(settings['elf'])
+            except Exception as exc:
+                raise ValueError(f'固件符号加载失败：{exc}') from exc
+        if 'dll' in settings:
+            validate_jlink_dll(settings['dll'])
+        self.save_settings(**settings)
+        if symbols is not None:
+            with QtCore.QSignalBlocker(self.elf_edit):
+                self.elf_edit.setText(settings['elf'])
+            self.reload_symbols_for_start(symbols)
+            self.keil_lookup_timer.stop()
+            self.set_keil_result('')
+            self.refresh_keil_buttons()
+        if 'dll' in settings:
+            with QtCore.QSignalBlocker(self.dll_edit):
+                self.dll_edit.setText(settings['dll'])
+        self.status.setText('已加载并保存路径' +
+                            (f' · {len(symbols.by_name):,} 个变量' if symbols is not None else ''))
+        return self.publish_paths()
+
+    def reload_symbols_for_start(self, symbols=None):
         saved_watch = [self.pack_item(self.tree.topLevelItem(index)) for index in range(self.tree.topLevelItemCount())]
         selected_path = self.item_path(self.tree.currentItem())
         scroll_position = (self.tree.horizontalScrollBar().value(), self.tree.verticalScrollBar().value())
@@ -1485,7 +1657,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             if pair and pair[0].treeWidget() is self.tree:
                 saved_curves.append(dict(path=self.item_path(pair[0]), x=list(curve['x']), y=list(curve['y']),
                                          color=curve['plot'].opts['pen'].color().name(), pane=curve['pane']))
-        symbols = Symbols(self.elf_edit.text().strip())
+        if symbols is None:
+            symbols = Symbols(self.elf_edit.text().strip())
         self.symbols = symbols
         self.record_elf_history(self.elf_edit.text())
         for index, saved in enumerate(saved_watch):
@@ -1545,7 +1718,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             self.register_tree.clear()
             self.svd = database
             for node in database.peripherals:
-                item = QtWidgets.QTreeWidgetItem(self.register_tree, [node.name, '', ''])
+                item = QtWidgets.QTreeWidgetItem(self.register_tree, [node.name, '', '', ''])
                 self.bind(item, node)
         finally:
             self.loading = False
@@ -1560,6 +1733,8 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         if self.node_monitorable(pair[1]):
             raw_text = item.data(1, ROLE + 7)
             number = item.data(1, ROLE + 8)
+            if isinstance(number, str):
+                number = int(number)
             if raw_text is not None:
                 item.setText(1, self.format_value(item, pair[1], raw_text, number))
         for child_index in range(item.childCount()):
@@ -1568,14 +1743,25 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
                 self.set_item_format(child, index)
 
     def format_value(self, item, node, raw_text, number):
-        if not isinstance(number, int):
+        if not isinstance(number, (int, float)) or isinstance(number, bool):
             return raw_text
         label = None
         if raw_text.endswith(')') and ' (' in raw_text:
             label = raw_text.rsplit(' (', 1)[0]
         value_format = item.data(0, ROLE + 9) or 0
         if value_format == 0:
+            scale = item.data(0, SCALE_ROLE) or ''
+            if scale:
+                scaled = apply_scale(number, scale)
+                value_text = f'{scaled:.6f}'.rstrip('0').rstrip('.')
+                if value_text == '-0':
+                    value_text = '0'
+                return f'{label} ({value_text})' if label else value_text
+            if not isinstance(number, int):
+                return raw_text
             value_text = str(number)
+        elif not isinstance(number, int):
+            return raw_text
         else:
             if hasattr(node, 'kind'):
                 bits = node.bit_width if node.kind == 'field' else node.bits
@@ -1621,6 +1807,130 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             return node.readable
         return not self.node_compound(node)
 
+    def toggle_notes(self, checked=False):
+        self.set_show_notes(bool(checked))
+
+    def set_show_notes(self, visible):
+        visible = bool(visible)
+        with QtCore.QSignalBlocker(self.show_notes_button):
+            self.show_notes_button.setChecked(visible)
+        for tree in (self.tree, self.register_tree):
+            tree.setColumnHidden(3, not visible)
+
+    def update_item_tooltip(self, item):
+        pair = self.items.get(item.data(0, ROLE))
+        if not pair:
+            return
+        node = pair[1]
+        description = getattr(node, 'description', '')
+        scale = item.data(0, SCALE_ROLE) or ''
+        tooltip = f'地址：0x{node.address:08X}'
+        if description:
+            tooltip += f'\n{description}'
+        if scale:
+            tooltip += f'\n系数：{scale}'
+        item.setToolTip(0, tooltip)
+
+    def refresh_item_display(self, item):
+        pair = self.items.get(item.data(0, ROLE))
+        if not pair or not self.node_monitorable(pair[1]):
+            return
+        raw_text = item.data(1, ROLE + 7)
+        number = item.data(1, ROLE + 8)
+        if isinstance(number, str):
+            number = int(number)
+        if raw_text is not None:
+            item.setText(1, self.format_value(item, pair[1], raw_text, number))
+
+    def set_item_scale(self, item, expression):
+        scale = parse_scale(expression)
+        with QtCore.QSignalBlocker(item.treeWidget()):
+            item.setData(0, SCALE_ROLE, scale)
+        self.update_item_tooltip(item)
+        self.refresh_item_display(item)
+        item.treeWidget().viewport().update()
+        return scale
+
+    def edit_scale(self, item):
+        pair = self.items.get(item.data(0, ROLE))
+        if not pair or not self.node_monitorable(pair[1]):
+            return
+        current = item.data(0, SCALE_ROLE) or ''
+        symbol = self.full_name(item).strip()
+        text, accepted = QtWidgets.QInputDialog.getText(
+            self, '设置变量系数',
+            f'{symbol}\n输入系数，如 *355、/355、*0.355（最多 6 位小数）\n留空或输入 1 清除系数',
+            text=current)
+        if not accepted:
+            return
+        try:
+            scale = self.set_item_scale(item, text)
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, '系数格式无效', str(exc))
+            return
+        self.status.setText(f'已设置系数 · {symbol} {scale}' if scale else f'已清除系数 · {symbol}')
+
+    def apply_api_watch_note(self, name, note, show_notes=None):
+        if self.closing:
+            raise MemoryUnavailable('J-Link Watch 正在关闭。')
+        matches = []
+        stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            if item.data(0, ROLE + 1) == 'page':
+                continue
+            if self.full_name(item).strip() == name:
+                matches.append(item)
+            stack.extend(item.child(i) for i in range(item.childCount()))
+        if not matches:
+            raise LookupError(f'Watch 中未找到变量：{name}')
+        previous_notes = [item.text(3) for item in matches]
+        previous_show = self.show_notes_button.isChecked()
+        with QtCore.QSignalBlocker(self.tree):
+            for item in matches:
+                item.setText(3, note)
+        if show_notes is not None:
+            self.set_show_notes(show_notes)
+        try:
+            self.save_settings()
+        except Exception:
+            with QtCore.QSignalBlocker(self.tree):
+                for item, previous in zip(matches, previous_notes):
+                    item.setText(3, previous)
+            if show_notes is not None:
+                self.set_show_notes(previous_show)
+            raise
+        self.status.setText(f'已更新备注 · {name}')
+        return {'success': True, 'name': name, 'note': note, 'updated': len(matches),
+                'show_notes': self.show_notes_button.isChecked()}
+
+    def apply_api_watch_scale(self, name, scale):
+        if self.closing:
+            raise MemoryUnavailable('J-Link Watch 正在关闭。')
+        scale = parse_scale(scale)
+        matches = []
+        stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+        while stack:
+            item = stack.pop()
+            if item.data(0, ROLE + 1) == 'page':
+                continue
+            if self.full_name(item).strip() == name:
+                matches.append(item)
+            stack.extend(item.child(i) for i in range(item.childCount()))
+        if not matches:
+            raise LookupError(f'Watch 中未找到变量：{name}')
+        previous_scales = [str(item.data(0, SCALE_ROLE) or '') for item in matches]
+        for item in matches:
+            self.set_item_scale(item, scale)
+        try:
+            self.save_settings()
+        except Exception:
+            for item, previous in zip(matches, previous_scales):
+                self.set_item_scale(item, previous)
+            raise
+        self.status.setText(f'已更新系数 · {name} {scale}' if scale else f'已清除系数 · {name}')
+        return {'success': True, 'name': name, 'scale': scale, 'updated': len(matches)}
+
     def add_row(self, checked=False, name=None):
         selected = self.tree.currentItem()
         while selected and selected.parent():
@@ -1628,7 +1938,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         index = self.tree.indexOfTopLevelItem(selected) + 1 if selected else self.tree.topLevelItemCount()
         if not self.restoring:
             index = max(index, self.pinned_watch_count())
-        item = QtWidgets.QTreeWidgetItem([name or '', '', ''])
+        item = QtWidgets.QTreeWidgetItem([name or '', '', '', ''])
         item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsEditable)
         self.tree.insertTopLevelItem(index, item)
         self.tree.setCurrentItem(item)
@@ -1647,7 +1957,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         if source < 0:
             return
         pinned = not bool(item.data(0, PIN_ROLE))
-        destination = self.pinned_watch_count() - (0 if pinned else 1)
+        destination = 0 if pinned else self.pinned_watch_count() - 1
         with QtCore.QSignalBlocker(self.tree):
             item.setData(0, PIN_ROLE, pinned)
             if source != destination:
@@ -1706,8 +2016,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         item.setData(0, ROLE + 9, int(inherited_format or 0))
         self.items[key] = (item, node)
         item.setText(2, self.node_type_name(node))
-        description = getattr(node, 'description', '')
-        item.setToolTip(0, f'地址：0x{node.address:08X}' + (f'\n{description}' if description else ''))
+        self.update_item_tooltip(item)
         if self.node_compound(node):
             item.setText(1, f'0x{node.address:08X}')
             item.setChildIndicatorPolicy(QtWidgets.QTreeWidgetItem.ChildIndicatorPolicy.ShowIndicator)
@@ -1761,7 +2070,9 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             children, total = database.children(pair[1], start)
             item.setData(0, ROLE + 4, True)
             for node in children:
-                child = QtWidgets.QTreeWidgetItem(item, [node.name, '', ''])
+                child = QtWidgets.QTreeWidgetItem(item, [node.name, '', '', ''])
+                if item.treeWidget() is self.tree:
+                    child.setFlags(child.flags() | QtCore.Qt.ItemFlag.ItemIsEditable)
                 self.bind(child, node)
             if start + len(children) < total:
                 more = QtWidgets.QTreeWidgetItem(item, [f'加载更多… ({start + len(children)}/{total})'])
@@ -1806,7 +2117,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
                         return
                     color = COLORS[len(self.curves) % len(COLORS)]
                     name = self.full_name(item)
-                    self.curves[key] = dict(x=deque(maxlen=3000), y=deque(maxlen=3000),
+                    self.curves[key] = dict(x=deque(maxlen=RECENT_POINTS), y=deque(maxlen=RECENT_POINTS),
                         name=name, pane=self.curve_destination,
                         plot=self.plot.plot([], [], pen=pg.mkPen(color, width=2)),
                         mini=self.timeline.plot([], [], pen=pg.mkPen(color, width=1)))
@@ -1822,6 +2133,63 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             self.timeline.removeItem(curve['mini'])
             self.chart.update_curve_hover()
 
+    def watch_double_clicked(self, item, column):
+        if column == 1:
+            self.edit_variable(item)
+        elif column == 0 and item.parent() is not None and item.data(0, ROLE) in self.items:
+            name = self.full_name(item).strip()
+            QtWidgets.QApplication.clipboard().setText(name)
+            self.status.setText(f'已复制变量名 · {name}')
+
+    def edit_variable(self, item):
+        pair = self.items.get(item.data(0, ROLE))
+        if not pair or item.treeWidget() is not self.tree or not self.symbols:
+            return
+        if not self.stop_button.isEnabled() or not self.reset_button.isEnabled():
+            self.status.setText('请先连接 J-Link 并等待当前操作完成。')
+            return
+        if self.variable_write is not None:
+            self.status.setText('正在等待上一次变量写入结果。')
+            return
+        symbol = self.full_name(item).strip()
+        try:
+            node, _, _, _ = self.symbols.write_target(symbol)
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        session = self.reader.thread
+        value, accepted = QtWidgets.QInputDialog.getText(
+            self, '修改变量值', f'{symbol} · 0x{node.address:08X}\n当前显示：{item.text(1)}\n输入新值（十六进制使用 0x 前缀）')
+        if not accepted:
+            return
+        if session is not self.reader.thread:
+            self.status.setText('J-Link 连接已变更，请重新选择变量。')
+            return
+        try:
+            future = self.reader.request_write(symbol, value)
+        except MemoryUnavailable as exc:
+            self.status.setText(str(exc))
+            return
+        self.variable_write = (future, symbol, time.monotonic() + MEMORY_TIMEOUT)
+        self.status.setText(f'正在写入 {symbol}…')
+
+    def refresh_variable_write(self):
+        if self.variable_write is None:
+            return
+        future, symbol, deadline = self.variable_write
+        if future.done():
+            self.variable_write = None
+            try:
+                result = future.result()
+            except Exception as exc:
+                self.status.setText(f'{symbol} 写入失败：{exc}')
+            else:
+                self.status.setText(f'{symbol} = {result["text"]} · 已读回校验 {result["address"]}')
+        elif time.monotonic() >= deadline:
+            self.variable_write = None
+            message = '写入仍在排队，已取消。' if future.cancel() else '写入结果未确认，请先读取变量确认当前值。'
+            self.status.setText(f'{symbol}：{message}')
+
     def context_menu(self, tree, point):
         item = tree.itemAt(point)
         if not item:
@@ -1831,6 +2199,17 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         if not pair:
             return
         menu = QtWidgets.QMenu(self)
+        if tree is self.tree:
+            edit_action = menu.addAction('修改变量值…')
+            edit_action.setEnabled(self.stop_button.isEnabled() and self.reset_button.isEnabled()
+                                   and self.node_monitorable(pair[1]))
+            edit_action.triggered.connect(lambda: self.edit_variable(item))
+            current_scale = item.data(0, SCALE_ROLE) or ''
+            scale_label = f'设置变量系数 ({current_scale})…' if current_scale else '设置变量系数…'
+            scale_action = menu.addAction(scale_label)
+            scale_action.setEnabled(self.node_monitorable(pair[1]))
+            scale_action.triggered.connect(lambda: self.edit_scale(item))
+            menu.addSeparator()
         decimal_action = menu.addAction('十进制')
         hex_action = menu.addAction('十六进制')
         ascii_action = menu.addAction('ASCII')
@@ -1870,6 +2249,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             return
         try:
             self.reload_symbols_for_start()
+            self.publish_paths()
         except Exception as exc:
             message = 'AXF / ELF 自动重新加载失败：' + str(exc)
             self.status.setText(message)
@@ -2024,6 +2404,34 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         command = self.service.take_command()
         while command is not None:
             action = command['action']
+            if action == 'paths_load':
+                future = command['future']
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(self.apply_api_paths(command['paths']))
+                    except Exception as exc:
+                        future.set_exception(exc)
+                command = self.service.take_command()
+                continue
+            if action == 'watch_note':
+                future = command['future']
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(self.apply_api_watch_note(command['name'], command['note'],
+                                                                    command['show_notes']))
+                    except Exception as exc:
+                        future.set_exception(exc)
+                command = self.service.take_command()
+                continue
+            if action == 'watch_scale':
+                future = command['future']
+                if future.set_running_or_notify_cancel():
+                    try:
+                        future.set_result(self.apply_api_watch_scale(command['name'], command['scale']))
+                    except Exception as exc:
+                        future.set_exception(exc)
+                command = self.service.take_command()
+                continue
             result = {'action': action, 'success': True, 'timestamp': time.time()}
             try:
                 if action == 'start':
@@ -2087,10 +2495,18 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.state.setText('●  曲线已暂停 · Watch 继续更新' if self.paused else '●  正在采集')
 
     def clear(self):
+        if self.export_future is not None and not self.export_future.done():
+            self.status.setText('数据正在导出，请在导出结束后清空。')
+            return
+        try:
+            self.service.clear()
+        except Exception as exc:
+            self.status.setText(f'清空历史缓存失败：{exc}')
+            return
         for pane in self.chart_panes:
             pane.clear_view()
-        self.service.clear()
         self.origin = time.monotonic()
+        self.cache_label_updated_at = 0
         for curve in self.curves.values():
             curve['x'].clear()
             curve['y'].clear()
@@ -2101,44 +2517,88 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
             pane.reset_view()
 
     def on_sample(self, timestamp, results):
+        self.on_samples([(timestamp, results)])
+
+    def on_samples(self, samples):
+        latest = {}
+        names = {}
+        rows = []
+        first_elapsed = None
+        wall_offset = time.time() - time.monotonic()
+        for timestamp, results in samples:
+            elapsed = timestamp - self.origin
+            if elapsed < 0:
+                continue
+            if first_elapsed is None:
+                first_elapsed = elapsed
+            last_elapsed = elapsed
+            for key, text, number in results:
+                pair = self.items.get(key)
+                if pair is not None:
+                    item, _ = pair
+                    if key not in names:
+                        names[key] = self.full_name(item).strip()
+                    latest[key] = (text, number)
+                    if number is not None:
+                        rows.append((wall_offset + timestamp, elapsed, names[key], number))
+                curve = self.curves.get(key)
+                if curve is not None and number is not None:
+                    scaled = apply_scale(number, pair[0].data(0, SCALE_ROLE) or '') if pair is not None else number
+                    curve['x'].append(elapsed)
+                    curve['y'].append(scaled)
+        if first_elapsed is None:
+            return
+
         self.loading = True
         values = []
-        for key, text, number in results:
-            pair = self.items.get(key)
-            if pair:
-                item, node = pair
+        tooltip = f'最近采样：{time.strftime("%H:%M:%S")}'
+        try:
+            for key, (text, number) in latest.items():
+                item, node = self.items[key]
                 display_text = self.format_value(item, node, text, number)
-                item.setData(1, ROLE + 7, text)
-                item.setData(1, ROLE + 8, number)
-                values.append((self.full_name(item), display_text, number, node.address, self.node_type_name(node)))
-                item.setText(1, display_text)
-                item.setToolTip(1, f'最近采样：{time.strftime("%H:%M:%S")}')
-            curve = self.curves.get(key)
-            if curve is not None and number is not None and timestamp >= self.origin:
-                curve['x'].append(timestamp - self.origin)
-                curve['y'].append(number)
-        self.loading = False
-        if timestamp >= self.origin:
-            try:
-                self.service.append(timestamp - self.origin, values)
-            except Exception as exc:
-                self.status.setText('历史缓存失败：' + str(exc))
-                self.stop()
+                if item.data(1, ROLE + 7) != text:
+                    item.setData(1, ROLE + 7, text)
+                # Qt 的整数存储为有符号 64 位，超出的无符号数保留十进制文本。
+                stored_number = number
+                if isinstance(number, int) and number >= 1 << 63:
+                    stored_number = str(number)
+                if item.data(1, ROLE + 8) != stored_number:
+                    item.setData(1, ROLE + 8, stored_number)
+                values.append((names[key], display_text, number, node.address, item.text(2)))
+                if item.text(1) != display_text:
+                    item.setText(1, display_text)
+                if item.toolTip(1) != tooltip:
+                    item.setToolTip(1, tooltip)
+        finally:
+            self.loading = False
+        try:
+            self.service.append_batch(rows, first_elapsed, last_elapsed, wall_offset + self.origin + last_elapsed, values)
+        except Exception as exc:
+            self.status.setText('历史缓存失败：' + str(exc))
+            self.stop()
 
     def draw(self):
+        self.finish_data_export()
         self.process_api_commands()
         for pane in self.memory_panes:
             pane.refresh_memory_view()
-        self.cache_label.setText(f'历史缓存 {self.service.path.stat().st_size / 1000000:.2f} / 500 MB · 关闭清除 · 本机数据接口 {self.service.base_url}')
+        self.refresh_variable_write()
+        now = time.monotonic()
+        if now - self.cache_label_updated_at >= 1:
+            self.cache_label.setText(f'历史缓存 {self.service.cache_bytes() / 1000000:.2f} / 500 MB · 关闭清除 · 本机数据接口 {self.service.base_url}')
+            self.cache_label_updated_at = now
         if not self.lower_chart.isHidden():
             self.sync_lower_chart()
         for pane in self.chart_panes:
             if not pane.isHidden():
                 if not self.paused:
                     pane.draw()
-                pane.update_curve_hover()
 
     def closeEvent(self, event):
+        if self.export_future is not None and not self.export_future.done():
+            self.status.setText('数据正在导出，请在导出结束后关闭。')
+            event.ignore()
+            return
         if self.service.active_keil_job is not None:
             self.status.setText('Keil 正在执行，请等待编译或下载结束后再关闭。')
             event.ignore()
@@ -2166,6 +2626,7 @@ class Window(SettingsMixin, QtWidgets.QMainWindow):
         self.service.set_status(keil={'available': False, 'reason': 'J-Link Watch 正在关闭。'})
         self.refresh_timer.stop()
         self.history_pool.shutdown(wait=True, cancel_futures=True)
+        self.export_pool.shutdown(wait=True, cancel_futures=True)
         self.service.close()
         event.accept()
 

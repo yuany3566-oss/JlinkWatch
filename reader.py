@@ -9,6 +9,19 @@ from PySide6 import QtCore
 import pylink
 
 
+def validate_jlink_dll(path):
+    library = None
+    try:
+        library = pylink.library.Library(dllpath=path)
+        # 复用连接时的 DLL 初始化检查，保持探针关闭。
+        pylink.JLink(lib=library)
+    except (OSError, AttributeError, TypeError) as exc:
+        raise ValueError(f'J-Link DLL 加载失败：{exc}') from exc
+    finally:
+        if library is not None:
+            library.unload()
+
+
 # VARIANT 的联合体在 64 位 Windows 上为两个指针宽度。
 class AccessibleVariant(ctypes.Structure):
     _fields_ = [('kind', wintypes.WORD), ('reserved', wintypes.WORD * 3),
@@ -141,7 +154,7 @@ class MemoryUnavailable(RuntimeError):
 class Reader(QtCore.QObject):
     connected = QtCore.Signal(str)
     failed = QtCore.Signal(str)
-    sampled = QtCore.Signal(float, object)
+    sampled = QtCore.Signal(object)
     stopped = QtCore.Signal()
     cpu_state = QtCore.Signal(bool)
     message = QtCore.Signal(str)
@@ -183,57 +196,93 @@ class Reader(QtCore.QObject):
         self.wakeup.set()
 
     def request_memory(self, target, length=None, offset=0):
+        return self.queue_memory(self.read_memory, target, length, offset)
+
+    def request_write(self, symbol, value):
+        return self.queue_memory(self.write_variable, symbol, value)
+
+    def queue_memory(self, operation, *args):
         future = Future()
         with self.lock:
             if not self.memory_ready or self.stop_event.is_set():
                 raise MemoryUnavailable('请先启动并连接 J-Link。')
             try:
-                self.memory_requests.put_nowait((future, target, length, offset))
+                self.memory_requests.put_nowait((future, operation, args))
             except queue.Full as exc:
-                raise MemoryUnavailable('内存读取队列已满，请稍后重试。') from exc
+                raise MemoryUnavailable('内存操作队列已满，请稍后重试。') from exc
             self.wakeup.set()
         return future
 
-    def read_memory(self, link, symbols):
+    def handle_memory_request(self, link, symbols):
         try:
-            future, target, length, offset = self.memory_requests.get_nowait()
+            future, operation, args = self.memory_requests.get_nowait()
         except queue.Empty:
             return
         if not future.set_running_or_notify_cancel():
             return
         try:
-            symbol = None
-            if target.lower().startswith('0x'):
-                if not target[2:] or any(c not in '0123456789abcdefABCDEF' for c in target[2:]):
-                    raise ValueError('请输入有效的 0x 十六进制地址。')
-                base = int(target, 16)
-                if base >= 1 << 32:
-                    raise ValueError('地址超出 32 位范围。')
-                size = (1 << 32) - base
-            else:
-                node = symbols.resolve(target)
-                base = node.address
-                size = symbols.size(node)
-                if node.bit_size:
-                    raise ValueError('位域没有独立的字节范围，请输入其所在对象或地址。')
-                symbol = target
-            if not 0 <= offset < size or not 0 <= base + offset < 1 << 32:
-                raise ValueError('偏移超出可读取范围。')
-            address = base + offset
-            available = min(size - offset, (1 << 32) - address)
-            count = min(MEMORY_DEFAULT_LENGTH, available) if length is None else length
-            if not 1 <= count <= MEMORY_MAX_LENGTH:
-                raise ValueError(f'读取字节数必须为 1～{MEMORY_MAX_LENGTH}。')
-            if count > available:
-                raise ValueError(f'从当前偏移最多可读取 {available} 字节。')
-            data = bytes(link.memory_read8(address, count))
-            if len(data) != count:
-                raise RuntimeError(f'内存读取不完整：0x{address:08X}，应读 {count} 字节，实际 {len(data)} 字节。')
-            future.set_result(dict(address=f'0x{address:08X}', symbol=symbol, offset=offset,
-                                   size=size, length=count, timestamp=time.time(), hex=data.hex(' ').upper(),
-                                   ascii=''.join(chr(byte) if 32 <= byte <= 126 else '.' for byte in data)))
+            future.set_result(operation(link, symbols, *args))
         except Exception as exc:
             future.set_exception(exc)
+
+    def read_memory(self, link, symbols, target, length, offset):
+        symbol = None
+        if target.lower().startswith('0x'):
+            if not target[2:] or any(c not in '0123456789abcdefABCDEF' for c in target[2:]):
+                raise ValueError('请输入有效的 0x 十六进制地址。')
+            base = int(target, 16)
+            if base >= 1 << 32:
+                raise ValueError('地址超出 32 位范围。')
+            size = (1 << 32) - base
+        else:
+            node = symbols.resolve(target)
+            base = node.address
+            size = symbols.size(node)
+            if node.bit_size:
+                raise ValueError('位域没有独立的字节范围，请输入其所在对象或地址。')
+            symbol = target
+        if not 0 <= offset < size or not 0 <= base + offset < 1 << 32:
+            raise ValueError('偏移超出可读取范围。')
+        address = base + offset
+        available = min(size - offset, (1 << 32) - address)
+        count = min(MEMORY_DEFAULT_LENGTH, available) if length is None else length
+        if not 1 <= count <= MEMORY_MAX_LENGTH:
+            raise ValueError(f'读取字节数必须为 1～{MEMORY_MAX_LENGTH}。')
+        if count > available:
+            raise ValueError(f'从当前偏移最多可读取 {available} 字节。')
+        data = bytes(link.memory_read8(address, count))
+        if len(data) != count:
+            raise RuntimeError(f'内存读取不完整：0x{address:08X}，应读 {count} 字节，实际 {len(data)} 字节。')
+        return dict(address=f'0x{address:08X}', symbol=symbol, offset=offset,
+                    size=size, length=count, timestamp=time.time(), hex=data.hex(' ').upper(),
+                    ascii=''.join(chr(byte) if 32 <= byte <= 126 else '.' for byte in data))
+
+    def write_variable(self, link, symbols, symbol, value):
+        node, data = symbols.encode_write(symbol, value)
+        address = node.address
+        size = len(data)
+        # 对齐的半字和字使用对应访问宽度，减少多字节变量出现中间值的机会。
+        width = min(4, size)
+        while address % width:
+            width //= 2
+        units = [int.from_bytes(data[i:i + width], 'little') for i in range(0, size, width)]
+        try:
+            written = link.memory_write(address, units, nbits=width * 8)
+        except Exception as exc:
+            raise RuntimeError(f'0x{address:08X} 写入报错，写入状态未确认：{exc}') from exc
+        if written != size:
+            raise RuntimeError(f'0x{address:08X} 写入不完整：应写 {size} 字节，实际 {written} 字节。')
+        try:
+            actual = bytes(link.memory_read8(address, size))
+        except Exception as exc:
+            raise RuntimeError(f'0x{address:08X} 已提交写入，读回失败：{exc}') from exc
+        if actual != data:
+            raise RuntimeError(f'0x{address:08X} 读回校验不一致：写入 {data.hex(" ").upper()}，'
+                               f'读回 {actual.hex(" ").upper() or "空"}。')
+        text, number = symbols.decode(node, actual)
+        return dict(success=True, verified=True, symbol=symbol, address=f'0x{address:08X}',
+                    type=symbols.type_name(node), length=size, text=text, value=number,
+                    hex=actual.hex(' ').upper(), timestamp=time.time())
 
     def configure_connection(self, link):
         # 按实际命令支持情况兼容旧 DLL，只忽略明确的未知命令错误。
@@ -261,6 +310,8 @@ class Reader(QtCore.QObject):
 
     def run(self, device, dll, symbols):
         link = None
+        batch = []
+        next_delivery = 0
         try:
             link = pylink.JLink(lib=pylink.library.Library(dllpath=dll))
             probes = link.connected_emulators()
@@ -302,7 +353,7 @@ class Reader(QtCore.QObject):
                         else:
                             self.reset_finished.emit(reset_started_at, '')
                 if not self.stop_event.is_set():
-                    self.read_memory(link, symbols)
+                    self.handle_memory_request(link, symbols)
                 started = time.monotonic()
                 if started - last_state_check >= 1:
                     self.cpu_state.emit(link.halted())
@@ -318,14 +369,30 @@ class Reader(QtCore.QObject):
                     if not 0 < size <= 8:
                         results.append((key, '<不支持该大小>', None))
                         continue
-                    data = bytes(link.memory_read8(node.address, size))
+                    address = node.address
+                    if not hasattr(node, 'decode') and size in (2, 4) and address % size == 0:
+                        byteorder = 'little'
+                        if not symbols.elf.little_endian:
+                            byteorder = 'big'
+                        if size == 2:
+                            units = link.memory_read16(address, 1)
+                        else:
+                            units = link.memory_read32(address, 1)
+                        data = b''.join(unit.to_bytes(size, byteorder) for unit in units)
+                    else:
+                        data = bytes(link.memory_read8(address, size))
                     if len(data) != size:
                         raise RuntimeError(f'读取失败：0x{node.address:08X}')
                     text, number = node.decode(data) if hasattr(node, 'decode') else symbols.decode(node, data)
                     if number is not None and not math.isfinite(number):
                         number = None
                     results.append((key, text, number))
-                self.sampled.emit(time.monotonic(), results)
+                timestamp = time.monotonic()
+                batch.append((timestamp, results))
+                if timestamp >= next_delivery:
+                    self.sampled.emit(batch)
+                    batch = []
+                    next_delivery = timestamp + .05
                 deadline = started + interval
                 while not self.stop_event.is_set() and self.commands.empty():
                     remaining = deadline - time.monotonic()
@@ -333,12 +400,14 @@ class Reader(QtCore.QObject):
                         break
                     self.wakeup.clear()
                     if not self.memory_requests.empty():
-                        self.read_memory(link, symbols)
+                        self.handle_memory_request(link, symbols)
                     elif not self.stop_event.is_set() and self.commands.empty():
                         self.wakeup.wait(remaining)
         except Exception as exc:
             self.failed.emit(str(exc))
         finally:
+            if batch:
+                self.sampled.emit(batch)
             with self.lock:
                 self.memory_ready = False
                 while not self.memory_requests.empty():

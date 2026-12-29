@@ -2,6 +2,7 @@ import configparser
 import json
 import math
 import os
+import re
 from io import StringIO
 from pathlib import Path
 from PySide6 import QtCore
@@ -9,6 +10,43 @@ import pyqtgraph as pg
 
 ROLE = QtCore.Qt.ItemDataRole.UserRole
 PIN_ROLE = ROLE + 10
+SCALE_ROLE = ROLE + 11
+SCALE_PATTERN = re.compile(r'^([*/])\s*([+-]?(?:\d+(?:\.\d{1,6})?|\.\d{1,6}))$')
+
+
+def parse_scale(expression):
+    if expression is None:
+        return ''
+    if not isinstance(expression, str):
+        raise ValueError('系数必须是字符串，例如 *355、/355、*0.355。')
+    text = expression.strip()
+    if not text or text == '1':
+        return ''
+    match = SCALE_PATTERN.fullmatch(text)
+    if not match:
+        raise ValueError('系数格式无效：请使用 *数值 或 /数值（如 *355、/355、*0.355），最多支持 6 位小数。')
+    operator, number_text = match.groups()
+    value = float(number_text)
+    if not math.isfinite(value) or value == 0:
+        raise ValueError('系数不能为 0 或无穷大。')
+    if value == 1.0:
+        return ''
+    sign = '-' if number_text.startswith('-') else ''
+    unsigned = number_text.lstrip('+-')
+    if '.' in unsigned:
+        integer, fraction = unsigned.split('.', 1)
+        fraction = fraction.rstrip('0')
+        unsigned = f'{integer or "0"}.{fraction}' if fraction else (integer or '0')
+    else:
+        unsigned = unsigned.lstrip('0') or '0'
+    return f'{operator}{sign}{unsigned}'
+
+
+def apply_scale(number, scale):
+    if not scale or not isinstance(number, (int, float)) or isinstance(number, bool):
+        return number
+    factor = float(scale[1:])
+    return number * factor if scale[0] == '*' else number / factor
 INI_SECTIONS = {
     'Device': ('elf', 'dll', 'device', 'interval', 'svd'),
     'Watch': ('watch', 'register_watch', 'watch_mode', 'selected', 'scroll', 'header', 'register_header'),
@@ -23,6 +61,7 @@ def save_config_ini(path, config):
     for section, fields in INI_SECTIONS.items():
         ini[section] = {field: json.dumps(config[field], ensure_ascii=False, allow_nan=False, indent=2)
                         for field in fields}
+    ini['Watch']['show_notes'] = json.dumps(bool(config.get('show_notes', False)), ensure_ascii=False)
     file = QtCore.QSaveFile(str(path))
     if not file.open(QtCore.QIODevice.OpenModeFlag.WriteOnly):
         raise OSError(file.errorString())
@@ -38,6 +77,12 @@ def watch_entry_valid(entry):
         return False
     children = entry.get('children', [])
     offset = entry.get('next_offset')
+    if not isinstance(entry.get('note', ''), str):
+        return False
+    try:
+        parse_scale(entry.get('scale', ''))
+    except ValueError:
+        return False
     return (type(entry.get('format', 0)) is int and 0 <= entry.get('format', 0) <= 2
             and all(type(entry.get(flag, False)) is bool for flag in ('expanded', 'pinned', 'checked', 'loaded'))
             and (offset is None or type(offset) is int and 0 <= offset <= 100000)
@@ -68,6 +113,13 @@ def load_config_ini(path):
         if ini.get('JLinkWatch', 'format', fallback='') != '1':
             raise ValueError('不是受支持的 J-Link Watch INI 配置。')
         config = {field: json.loads(ini[section][field]) for section, fields in INI_SECTIONS.items() for field in fields}
+        if ini.has_option('Watch', 'show_notes'):
+            show_notes = json.loads(ini.get('Watch', 'show_notes'))
+            if type(show_notes) is not bool:
+                raise ValueError('配置字段 show_notes 必须是布尔值。')
+            config['show_notes'] = show_notes
+        else:
+            config['show_notes'] = False
         for field in ('elf', 'dll', 'device', 'svd', 'geometry', 'header', 'register_header'):
             if not isinstance(config[field], str):
                 raise ValueError(f'配置字段 {field} 必须是文本。')
@@ -150,10 +202,21 @@ class SettingsMixin:
                     pinned=bool(item.data(0, PIN_ROLE)),
                     checked=item.checkState(0) == QtCore.Qt.CheckState.Checked,
                     format=int(item.data(0, ROLE + 9) or 0),
+                    note=item.text(3),
+                    scale=str(item.data(0, SCALE_ROLE) or ''),
                     loaded=bool(item.childCount()) or item.data(0, ROLE + 4) is True,
                     next_offset=next_offset, children=children)
 
     def unpack_item(self, item, saved):
+        if isinstance(saved.get('note'), str):
+            with QtCore.QSignalBlocker(item.treeWidget()):
+                item.setText(3, saved['note'])
+        if 'scale' in saved:
+            scale = parse_scale(saved.get('scale', ''))
+            with QtCore.QSignalBlocker(item.treeWidget()):
+                item.setData(0, SCALE_ROLE, scale)
+            if hasattr(self, 'update_item_tooltip'):
+                self.update_item_tooltip(item)
         if saved.get('pinned') and item.treeWidget() is self.tree and item.parent() is None:
             with QtCore.QSignalBlocker(self.tree):
                 item.setData(0, PIN_ROLE, True)
@@ -201,6 +264,7 @@ class SettingsMixin:
                       svd=svd_path,
                       register_watch=[self.pack_item(self.register_tree.topLevelItem(i)) for i in range(self.register_tree.topLevelItemCount())],
                       watch_mode=self.watch_mode.currentIndex(),
+                      show_notes=self.show_notes_button.isChecked(),
                       display_mode=self.display_mode.currentIndex(), curve_destination=self.curve_destination,
                       chart_views=[dict(follow=pane.follow.isChecked(), region=list(pane.region.getRegion()),
                                         x=pane.plot.viewRange()[0], y=pane.plot.viewRange()[1],
@@ -221,9 +285,11 @@ class SettingsMixin:
                       resume_sampling=bool(self.busy), paused=bool(self.paused),
                       curves=[dict(path=self.item_path(self.items[key][0]),
                                    color=curve['plot'].opts['pen'].color().name(), pane=curve['pane']) for key, curve in self.curves.items()])
-    def save_settings(self):
+    def save_settings(self, **overrides):
         # 配置采用原子替换，采样数据不写入配置文件。
         config = self.capture_settings()
+        config.update(overrides)
+        config['dialog_directories'] = self.dialog_directories
         target = self.settings_path
         temporary = target.with_suffix('.json.tmp')
         temporary.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding='utf-8')
@@ -238,6 +304,8 @@ class SettingsMixin:
                 config = {}
         except (OSError, ValueError):
             pass
+        directories = config.get('dialog_directories')
+        self.dialog_directories = directories if isinstance(directories, dict) else {}
         self.apply_settings(config)
 
     def apply_settings(self, config):
@@ -313,6 +381,7 @@ class SettingsMixin:
                 self.tree.header().restoreState(QtCore.QByteArray.fromBase64(config['header'].encode('ascii')))
             if config.get('register_header'):
                 self.register_tree.header().restoreState(QtCore.QByteArray.fromBase64(config['register_header'].encode('ascii')))
+            self.set_show_notes(bool(config.get('show_notes', False)))
             self.watch_mode.setCurrentIndex(config.get('watch_mode', 0))
             self.display_mode.setCurrentIndex(config.get('display_mode', 0))
             self.set_curve_destination(config.get('curve_destination', 0))

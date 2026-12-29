@@ -1,4 +1,5 @@
 import io
+import math
 import re
 import struct
 from dataclasses import dataclass
@@ -24,6 +25,14 @@ class Symbols:
         self.elf = ELFFile(self.stream)
         if not self.elf.has_dwarf_info():
             raise ValueError('文件不包含 DWARF 调试信息，请使用带调试信息的 AXF / ELF。')
+        sections = list(self.elf.iter_sections())
+        writable = {index: section for index, section in enumerate(sections)
+                    if section['sh_flags'] & 7 == 3 and section['sh_size']}
+        self.writable_ranges = tuple(
+            (section['sh_addr'], section['sh_addr'] + section['sh_size'])
+            for section in writable.values()
+        )
+        self.writable_axf_objects = self.axf_objects(sections, writable) if self.elf['e_machine'] == 'EM_ARM' else {}
         self.dwarf = self.elf.get_dwarf_info()
         self.expr = DWARFExprParser(self.dwarf.structs)
         self.variables = {}
@@ -52,6 +61,36 @@ class Symbols:
                 self.variables[name] = nodes[0]
         if not self.variables:
             raise ValueError('没有找到具有固定地址的变量。')
+
+    @staticmethod
+    def axf_objects(sections, writable):
+        # Keil 压缩初始化数据时，RW 节的文件长度可能小于 RAM 中展开后的长度。
+        # 对 RW 节与同名 ZI 节之间的范围，只认可符号表内有明确起止地址的对象。
+        gaps = {}
+        for index, section in writable.items():
+            if section['sh_type'] != 'SHT_PROGBITS':
+                continue
+            end = section['sh_addr'] + section['sh_size']
+            next_zi = min((zi['sh_addr'] for zi in writable.values()
+                           if zi['sh_type'] == 'SHT_NOBITS' and zi.name == section.name
+                           and zi['sh_addr'] >= end), default=end)
+            if next_zi > end:
+                gaps[index] = (section['sh_addr'], next_zi)
+        objects = {}
+        if not gaps:
+            return objects
+        for table in sections:
+            if table['sh_type'] != 'SHT_SYMTAB':
+                continue
+            for symbol in table.iter_symbols():
+                if symbol['st_info']['type'] != 'STT_OBJECT':
+                    continue
+                bounds = gaps.get(symbol['st_shndx'])
+                address, size = symbol['st_value'], symbol['st_size']
+                if bounds and size and bounds[0] <= address < address + size <= bounds[1]:
+                    key = (symbol.name, address)
+                    objects[key] = max(objects.get(key, 0), size)
+        return objects
 
     @staticmethod
     def name(die):
@@ -155,12 +194,16 @@ class Symbols:
             children.append(child)
         return children[start:start + limit], len(children)
 
-    def resolve(self, expression):
-        expression = expression.strip()
+    @staticmethod
+    def expression_root(expression):
         match = re.match(r'^(?:[^:\[\]]+::)?[^.\[\]:]+', expression)
         if not match:
             raise ValueError('请输入变量名')
-        name = match[0]
+        return match[0]
+
+    def resolve(self, expression, *, writable=False):
+        expression = expression.strip()
+        name = self.expression_root(expression)
         if name not in self.variables:
             if name in self.by_name:
                 raise ValueError('存在同名静态变量，请使用 文件名.c::变量名')
@@ -169,6 +212,8 @@ class Symbols:
         node = Node(source.name, source.address, source.die)
         tail = expression[len(name):]
         while tail:
+            if writable and self.is_const(node.die):
+                raise ValueError('变量或其所属对象为 const。')
             match = re.match(r'^(?:\.([A-Za-z_]\w*)|\[(\d+)\])', tail)
             if not match:
                 raise ValueError('表达式支持变量、.成员和[下标]')
@@ -188,12 +233,97 @@ class Symbols:
             tail = tail[len(match[0]):]
         return node
 
+    @staticmethod
+    def is_const(die):
+        seen = set()
+        while die.tag in ('DW_TAG_typedef', 'DW_TAG_volatile_type', 'DW_TAG_const_type', 'DW_TAG_restrict_type'):
+            if die.tag == 'DW_TAG_const_type':
+                return True
+            if die.offset in seen or 'DW_AT_type' not in die.attributes:
+                break
+            seen.add(die.offset)
+            die = die.get_DIE_from_attribute('DW_AT_type')
+        return False
+
+    @staticmethod
+    def encoding(die):
+        attribute = die.attributes.get('DW_AT_encoding')
+        if attribute is not None:
+            return attribute.value
+        if die.tag == 'DW_TAG_enumeration_type':
+            if 'DW_AT_type' in die.attributes:
+                return Symbols.encoding(Symbols.base(die.get_DIE_from_attribute('DW_AT_type')))
+            return 5 if any(child.attributes['DW_AT_const_value'].value < 0
+                            for child in die.iter_children() if child.tag == 'DW_TAG_enumerator') else 7
+        return None
+
+    def write_target(self, expression):
+        node = self.resolve(expression, writable=True)
+        die = self.base(node.die)
+        if self.is_const(node.die):
+            raise ValueError('变量为 const。')
+        if node.bit_size or self.compound(node) or die.tag not in ('DW_TAG_base_type', 'DW_TAG_enumeration_type'):
+            raise ValueError('请选择可独立写入的标量变量、数组元素或结构体成员。')
+        size = self.size(node)
+        encoding = self.encoding(die)
+        if (size not in (1, 2, 4, 8) or encoding not in (2, 4, 5, 6, 7, 8)
+                or (encoding == 4 and size not in (4, 8))):
+            raise ValueError('该变量的类型或宽度不支持写入。')
+        # 仅写入固件声明的可写内存段，并排除 Flash、外设与系统控制区。
+        end = node.address + size
+        if not 0x10000000 <= node.address < end <= 0x40000000:
+            raise ValueError('变量不在 AXF / ELF 声明的可写 RAM 段内。')
+        if not any(start <= node.address and end <= stop for start, stop in self.writable_ranges):
+            root = self.variables[self.expression_root(expression.strip())]
+            size_in_table = self.writable_axf_objects.get((root.name, root.address), 0)
+            if not root.address <= node.address < end <= root.address + size_in_table:
+                raise ValueError('变量不在 AXF / ELF 声明的可写 RAM 段内。')
+        return node, die, size, encoding
+
+    def encode_write(self, expression, value):
+        node, die, size, encoding = self.write_target(expression)
+        order = 'little' if self.elf.little_endian else 'big'
+        if encoding == 4:
+            try:
+                numeric = float(value)
+                if isinstance(value, bool) or not math.isfinite(numeric):
+                    raise ValueError
+                return node, struct.pack(('<' if order == 'little' else '>') + ('f' if size == 4 else 'd'), numeric)
+            except (ValueError, OverflowError, TypeError) as exc:
+                raise ValueError('请输入目标浮点类型范围内的有限数值。') from exc
+
+        if isinstance(value, str):
+            text = value.strip()
+            if encoding == 2 and text.lower() in ('true', 'false'):
+                value = text.lower() == 'true'
+            else:
+                if die.tag == 'DW_TAG_enumeration_type':
+                    for child in die.iter_children():
+                        if child.tag == 'DW_TAG_enumerator' and self.name(child) == text:
+                            text = str(child.attributes['DW_AT_const_value'].value)
+                            break
+                if not re.fullmatch(r'[+-]?(?:[0-9]+|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+)', text):
+                    raise ValueError('请输入整数或该类型的枚举名称。')
+                value = int(text, 10 if re.fullmatch(r'[+-]?[0-9]+', text) else 0)
+        if encoding == 2:
+            if type(value) not in (bool, int) or value not in (0, 1):
+                raise ValueError('布尔值仅接受 true、false、0 或 1。')
+        elif type(value) is not int:
+            raise ValueError('请输入整数或该类型的枚举名称。')
+        signed = encoding in (5, 6)
+        try:
+            return node, value.to_bytes(size, order, signed=signed)
+        except OverflowError as exc:
+            bits = size * 8
+            low = -(1 << (bits - 1)) if signed else 0
+            high = (1 << (bits - int(signed))) - 1
+            raise ValueError(f'数值超出变量范围 {low}～{high}。') from exc
+
     def decode(self, node, data):
         die = self.base(node.die)
         order = 'little' if self.elf.little_endian else 'big'
         raw = int.from_bytes(data, order)
-        encoding = die.attributes.get('DW_AT_encoding')
-        encoding = encoding.value if encoding else None
+        encoding = self.encoding(die)
         if node.bit_size:
             raw = (raw >> node.bit_offset) & ((1 << node.bit_size) - 1)
             if encoding in (5, 6) and raw & (1 << (node.bit_size - 1)):
